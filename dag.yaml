@@ -1,0 +1,66 @@
+
+nodes:
+  - id: ingest
+    label: Raw Ingest
+    symbol: circle
+    category: Ingest
+  - id: standardize
+    label: Standardize
+    symbol: circle
+    category: Transform
+  - id: cleanse
+    label: Cleanse
+    symbol: circle
+    category: Transform
+  - id: mapping
+    label: Mapping Bundle
+    symbol: roundRect
+    category: Transform
+    expandable: true
+    children:
+      - id: map_fields
+        label: Field Map
+        symbol: circle
+        category: Transform
+      - id: map_lookup
+        label: Lookup Join
+        symbol: circle
+        category: Transform
+      - id: map_currency
+        label: Currency Normalize
+        symbol: circle
+        category: Transform
+  - id: decision1
+    label: Rules Gate
+    symbol: diamond
+    category: Decision
+  - id: rejects
+    label: Rejects
+    symbol: roundRect
+    category: Rejects
+  - id: derive
+    label: Cashflow Derive
+    symbol: circle
+    category: Derive
+  - id: reconcile
+    label: Reconcile
+    symbol: circle
+    category: Reconcile
+  - id: output
+    label: Cashflow-Ready Output
+    symbol: rect
+    category: Output
+
+edges:
+  - [ingest, standardize]
+  - [standardize, cleanse]
+  - [cleanse, mapping]
+  - [mapping, decision1]
+  - [decision1, rejects]
+  - [decision1, derive]
+  - [derive, reconcile]
+  - [reconcile, output]
+  # Child chain when mapping is expanded
+  - [map_fields, map_lookup]
+  - [map_lookup, map_currency]
+  - [map_currency, decision1]

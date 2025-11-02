@@ -3,3 +3,4 @@ streamlit>=1.36
 pandas>=2.1
 numpy>=1.26
 streamlit-echarts>=0.4.0
+pyyaml>=6.0

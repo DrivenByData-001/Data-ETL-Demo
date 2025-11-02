@@ -2,15 +2,22 @@
 import streamlit as st
 import pandas as pd
 import numpy as np
+import yaml
 from streamlit_echarts import st_echarts
 
-st.set_page_config(page_title="Life ETL → Cashflow Demo", layout="wide")
+st.set_page_config(page_title="Life ETL → Cashflow Demo (YAML)", layout="wide")
 
 @st.cache_data
 def load_data():
     return pd.read_csv("data/raw_policies.csv", parse_dates=["issue_date"])
 
+@st.cache_data
+def load_dag():
+    with open("dag.yaml","r") as f:
+        return yaml.safe_load(f)
+
 df_raw = load_data()
+dag_cfg = load_dag()
 
 def cleanse(df: pd.DataFrame) -> pd.DataFrame:
     df2 = df.copy()
@@ -25,13 +32,15 @@ df_clean = cleanse(df_raw)
 st.sidebar.title("Controls")
 cohort = st.sidebar.selectbox("Currency filter", ["All","EUR","USD","GBP"])
 slice_mode = st.sidebar.radio("DAG Slice", ["none","forward","back","both"], horizontal=True)
-if "expand_mapping" not in st.session_state:
-    st.session_state.expand_mapping = False
+
+# Track expansion state per expandable node
+if "expanded_bundles" not in st.session_state:
+    st.session_state.expanded_bundles = set()
 if "focus_node" not in st.session_state:
     st.session_state.focus_node = None
 
 st.title("Life ETL → Cashflow (POC)")
-st.caption("Dummy data • Expandable DAG • Forward/backward slicing • DQ & mapping visuals")
+st.caption("YAML-driven DAG • Expandable bundles • Forward/backward slicing • DQ & mapping visuals")
 
 df_view = df_raw if cohort=="All" else df_raw[df_raw["currency"]==cohort]
 c1,c2,c3,c4 = st.columns(4)
@@ -43,38 +52,41 @@ with c4: st.metric("Currencies", df_view['currency'].nunique())
 with st.expander("Data sample", expanded=False):
     st.dataframe(df_view.head(20))
 
-# ========= DAG =========
-st.markdown("### Interactive ETL Flow")
-st.caption("Click **Mapping Bundle** to expand/collapse. Click any node to focus, then use the sidebar to slice.")
+# ===================== YAML-driven DAG =====================
+st.markdown("### Interactive ETL Flow (from YAML)")
+st.caption("Click an expandable bundle (e.g., Mapping Bundle) to expand/collapse. Click any node to focus, then use the sidebar to slice.")
 
-def build_dag(expand_mapping: bool):
-    nodes = [
-        {"id":"ingest","name":"Raw Ingest","symbol":"circle","category":0},
-        {"id":"standardize","name":"Standardize","symbol":"circle","category":1},
-        {"id":"cleanse","name":"Cleanse","symbol":"circle","category":1},
-        {"id":"decision1","name":"Rules Gate","symbol":"diamond","category":2},
-        {"id":"rejects","name":"Rejects","symbol":"roundRect","category":3},
-        {"id":"derive","name":"Cashflow Derive","symbol":"circle","category":4},
-        {"id":"reconcile","name":"Reconcile","symbol":"circle","category":5},
-        {"id":"output","name":"Cashflow-Ready Output","symbol":"rect","category":6},
-    ]
-    edges = [("ingest","standardize"), ("standardize","cleanse")]
-    if expand_mapping:
-        nodes += [
-            {"id":"map_bundle","name":"Mapping Bundle (expanded)","symbol":"roundRect","category":1},
-            {"id":"map_fields","name":"Field Map","symbol":"circle","category":1},
-            {"id":"map_lookup","name":"Lookup Join","symbol":"circle","category":1},
-            {"id":"map_curr","name":"Currency Normalize","symbol":"circle","category":1},
-        ]
-        edges += [("cleanse","map_fields"), ("map_fields","map_lookup"), ("map_lookup","map_curr"), ("map_curr","decision1")]
-    else:
-        nodes += [{"id":"map_bundle","name":"Mapping Bundle","symbol":"roundRect","category":1}]
-        edges += [("cleanse","map_bundle"), ("map_bundle","decision1")]
-    edges += [("decision1","rejects"), ("decision1","derive"), ("derive","reconcile"), ("reconcile","output")]
-    e_nodes = [{"id":n["id"], "name":n["name"], "symbol":n["symbol"], "category":n["category"],
-                "symbolSize": 70 if n["symbol"]=="diamond" else 55} for n in nodes]
-    e_edges = [{"source": s, "target": t} for s,t in edges]
-    return e_nodes, e_edges
+def build_from_yaml(cfg, expanded_ids):
+    # Index nodes
+    node_idx = {n["id"]: n for n in cfg["nodes"]}
+    expandable = {n["id"] for n in cfg["nodes"] if n.get("expandable")}
+    children_map = {n["id"]: [c["id"] for c in n.get("children", [])] for n in cfg["nodes"] if n.get("children")}
+
+    # Visible nodes: start with top-level nodes; include children only for expanded bundles
+    visible_ids = set()
+    for n in cfg["nodes"]:
+        if n.get("children"):
+            if n["id"] in expanded_ids:
+                visible_ids |= set(children_map[n["id"]])
+            visible_ids.add(n["id"])
+        else:
+            visible_ids.add(n["id"])
+
+    # Visible edges: base edges + child chain edges when expanded
+    base_edges = [(s,t) for s,t in cfg["edges"] if (s in visible_ids and t in visible_ids)]
+    # Node visuals
+    def sym_size(sym):
+        return 70 if sym=="diamond" else 55
+    e_nodes = [{
+        "id": nid,
+        "name": (node_idx[nid].get("label") or nid) + ((" (expanded)" if nid in expanded_ids and nid in expandable else "")),
+        "symbol": node_idx[nid].get("symbol","circle"),
+        "category": node_idx[nid].get("category","Other"),
+        "symbolSize": sym_size(node_idx[nid].get("symbol","circle")),
+    } for nid in visible_ids]
+
+    e_edges = [{"source": s, "target": t} for s,t in base_edges]
+    return e_nodes, e_edges, expandable
 
 def filter_slice(nodes, edges, focus_id, mode):
     if mode=="none" or not focus_id:
@@ -103,10 +115,10 @@ def filter_slice(nodes, edges, focus_id, mode):
     edges2 = [e for e in edges if e["source"] in keep and e["target"] in keep]
     return nodes2, edges2
 
-def dag_chart(expand_mapping, focus_id, slice_mode):
-    nodes, edges = build_dag(expand_mapping)
+def dag_chart(cfg, expanded_ids, focus_id, slice_mode):
+    nodes, edges, expandable = build_from_yaml(cfg, expanded_ids)
     nodes2, edges2 = filter_slice(nodes, edges, focus_id, slice_mode)
-    categories = [{"name":n} for n in ["Ingest","Transform","Decision","Rejects","Derive","Reconcile","Output"]]
+    categories = [{"name":c} for c in sorted({n["category"] for n in nodes})]
     option = {
         "tooltip": {"show": True},
         "series": [{
@@ -123,23 +135,25 @@ def dag_chart(expand_mapping, focus_id, slice_mode):
         }]
     }
     events = {"click": "function(params) { return params.data && params.data.id ? params.data.id : null; }"}
-    return option, events
+    return option, events, expandable
 
 colA, colB = st.columns([2,1])
 with colA:
-    option, events = dag_chart(st.session_state.expand_mapping, st.session_state.focus_node, slice_mode)
-    clicked = st_echarts(options=option, events=events, height="520px", key=f"dag-{st.session_state.expand_mapping}-{slice_mode}")
+    option, events, expandable = dag_chart(dag_cfg, st.session_state.expanded_bundles, st.session_state.focus_node, slice_mode)
+    clicked = st_echarts(options=option, events=events, height="520px", key=f"dag-yaml-{len(st.session_state.expanded_bundles)}-{slice_mode}")
 with colB:
     st.subheader("DAG Controls")
     st.write("Focused node:", st.session_state.focus_node or "—")
-    if st.button("Toggle Mapping Bundle"):
-        st.session_state.expand_mapping = not st.session_state.expand_mapping
+    st.write("Expanded bundles:", ", ".join(sorted(st.session_state.expanded_bundles)) or "—")
     if clicked:
         st.session_state.focus_node = clicked
-        if clicked == "map_bundle":
-            st.session_state.expand_mapping = not st.session_state.expand_mapping
+        if clicked in expandable:
+            if clicked in st.session_state.expanded_bundles:
+                st.session_state.expanded_bundles.remove(clicked)
+            else:
+                st.session_state.expanded_bundles.add(clicked)
 
-# ========= Data Quality & Profiling =========
+# ===================== DQ & Profiling =====================
 st.markdown("## Data Quality & Profiling")
 
 rules = {
@@ -179,7 +193,7 @@ dist = pd.DataFrame({
 })
 st.line_chart(dist.rolling(50, min_periods=1).mean())
 
-# ========= Mapping & Transformation =========
+# ===================== Mapping & Transformation =====================
 st.markdown("## Mapping & Transformation")
 
 mapping_matrix = pd.DataFrame({
@@ -192,7 +206,7 @@ mapping_matrix = pd.DataFrame({
 }, index=["src.policy_id","src.issue_date","src.product_code","src.currency","src.premium"])
 st.dataframe(mapping_matrix.style.background_gradient(cmap="Greens"))
 
-# ========= Sample Policy Trace =========
+# ===================== Sample Policy Trace =====================
 st.markdown("## Sample Policy Trace")
 sample = df_raw.sample(1, random_state=7).iloc[0]
 sample_after = df_clean[df_clean["policy_id"]==sample["policy_id"]].iloc[0]
@@ -205,7 +219,7 @@ with c2:
     st.json({k: (str(v) if hasattr(v,"isoformat") else v) for k,v in sample_after.items()})
 st.caption("Demo cleansing fixes negative premiums, standardizes mode, and fills missing product codes.")
 
-# ========= Exceptions export =========
+# ===================== Exceptions export =====================
 st.markdown("## Exceptions export")
 bad = df_raw[(df_raw["premium"]<0) | (df_raw["product_code"].isna())]
 st.download_button("Download exceptions CSV", bad.to_csv(index=False), file_name="exceptions_demo.csv", mime="text/csv")
